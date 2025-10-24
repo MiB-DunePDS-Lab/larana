@@ -39,10 +39,12 @@
 
 // LArSoft includes
 #include "larana/OpticalDetector/OpDetResponseInterface.h"
+#include "larcore/CoreUtils/ServiceUtil.h"
 #include "larcore/Geometry/Geometry.h"
 #include "larcore/Geometry/WireReadout.h"
 #include "larcorealg/Geometry/CryostatGeo.h"
 #include "larcorealg/Geometry/OpDetGeo.h"
+#include "larcorealg/CoreUtils/counter.h"
 #include "lardataobj/MCBase/MCTrack.h"
 #include "lardataobj/Simulation/SimChannel.h"
 #include "lardataobj/Simulation/SimPhotons.h"
@@ -63,6 +65,7 @@
 
 // C++ language includes
 #include <cassert>
+#include <cstdio>
 #include <cstring>
 #include <iostream>
 
@@ -78,6 +81,8 @@ namespace opdet {
     void endJob();
 
   private:
+    /// Fill opDets geometry ttree
+    void fill_opdet_geo_tree();
     /// Threshold used to resolve between visible and ultraviolet light.
     static constexpr double kVisibleThreshold = 200.0; // nm
 
@@ -92,19 +97,23 @@ namespace opdet {
     TTree* fThePhotonTreeAll;
     TTree* fThePhotonTreeDetected;
     TTree* fTheOpDetTree;
+    TTree* fTheOpDetGeoTree;
     TTree* fTheEventTree;
 
     // Parameters to read in
 
     std::vector<std::string> fInputModule; // Input tag for OpDet collection
+    std::vector<int> fInputModuleCode = {}; // Input code to be stored in output
 
     int fVerbosity; // Level of output to write to std::out
 
     bool fMakeDetectedPhotonsTree; //
     bool fMakeAllPhotonsTree;      //
     bool fMakeOpDetsTree;          // Switches to turn on or off each output
+    bool fMakeOpDetsGeoTree;       // 
     bool fMakeOpDetEventsTree;     //
     bool fSavePhotonOrigins;       //
+    bool fIncludePhotonTime;       //
 
     //  float fQE;                     // Quantum efficiency of tube
 
@@ -131,8 +140,17 @@ namespace opdet {
     Int_t fCountEventDetected;
     //  Int_t fCountEventDetectedwithRefl;
 
+    Int_t fNTickTime = 0;
+    std::vector<int> fPhotonTickTime = {}; 
+    std::vector<int> fNPhotonsPerTick = {};
     Int_t fEventID;
     Int_t fOpChannel;
+
+    // OpDet geo information
+    Float_t opDetH = 0.0; //! OpDet height
+    Float_t opDetL = 0.0; //! OpDet lenght
+    Float_t opDetW = 0.0; //! OpDet width
+    Float_t opDetPos[3] = {0.0, 0.0, 0.0}; //! OpDet position
 
     //for the analysis tree of the light (gamez)
     bool fMakeLightAnalysisTree;
@@ -140,7 +158,7 @@ namespace opdet {
     std::vector<std::vector<std::vector<double>>> fSignals_vis;
 
     TTree* fLightAnalysisTree = nullptr;
-    int fRun, fTrackID, fpdg, fmotherTrackID;
+    int fRun, fTrackID, fpdg, fmotherTrackID, fsimphModuleCode;
     double fEnergy, fdEdx;
     std::vector<double> fPosition0;
     std::vector<std::vector<double>> fstepPositions;
@@ -178,12 +196,22 @@ namespace opdet {
     catch (...) {
       fInputModule.push_back(pset.get<std::string>("InputModule", "largeant"));
     }
+    
+    try {
+      fInputModuleCode = pset.get<std::vector<int>>("InputModuleCode");
+    }
+    catch (...) {
+      fInputModuleCode = {};
+    }
+
     fMakeAllPhotonsTree = pset.get<bool>("MakeAllPhotonsTree");
     fMakeDetectedPhotonsTree = pset.get<bool>("MakeDetectedPhotonsTree");
     fSavePhotonOrigins = pset.get<bool>("SavePhotonOrigins", false);
     fMakeOpDetsTree = pset.get<bool>("MakeOpDetsTree");
+    fMakeOpDetsGeoTree = pset.get<bool>("MakeOpDetsGeoTree", false);
     fMakeOpDetEventsTree = pset.get<bool>("MakeOpDetEventsTree");
     fMakeLightAnalysisTree = pset.get<bool>("MakeLightAnalysisTree", false);
+    fIncludePhotonTime = pset.get<bool>("IncludePhotonTime", false);
     //fQE=                       pset.get<double>("QuantumEfficiency");
     //fWavelengthCutLow=         pset.get<double>("WavelengthCutLow");
     //fWavelengthCutHigh=        pset.get<double>("WavelengthCutHigh");
@@ -258,9 +286,24 @@ namespace opdet {
       fTheOpDetTree->Branch("OpChannel", &fOpChannel, "OpChannel/I");
       fTheOpDetTree->Branch("CountAll", &fCountOpDetAll, "CountAll/I");
       fTheOpDetTree->Branch("CountDetected", &fCountOpDetDetected, "CountDetected/I");
+      fTheOpDetTree->Branch("InputModuleCode", &fsimphModuleCode, "InputModuleCode/I");
       if (fPVS->StoreReflected())
         fTheOpDetTree->Branch("CountReflDetected", &fCountOpDetReflDetected, "CountReflDetected/I");
       fTheOpDetTree->Branch("Time", &fTime, "Time/F");
+      if (fIncludePhotonTime) {
+        fTheOpDetTree->Branch("TickTime", &fPhotonTickTime);
+        fTheOpDetTree->Branch("NPhotonsPerTick", &fNPhotonsPerTick);
+      }
+    }
+
+    if (fMakeOpDetsGeoTree) {
+      fTheOpDetGeoTree = tfs->make<TTree>("OpDetsGeo", "opDetMap");
+      fTheOpDetGeoTree->Branch("opDetH", &opDetH); 
+      fTheOpDetGeoTree->Branch("opDetL", &opDetL); 
+      fTheOpDetGeoTree->Branch("opDetW", &opDetW);
+      fTheOpDetGeoTree->Branch("opDetPos", &opDetPos, "opDetPos[3]/F");
+
+      fill_opdet_geo_tree();
     }
 
     if (fMakeOpDetEventsTree) {
@@ -268,8 +311,8 @@ namespace opdet {
       fTheEventTree->Branch("EventID", &fEventID, "EventID/I");
       fTheEventTree->Branch("CountAll", &fCountEventAll, "CountAll/I");
       fTheEventTree->Branch("CountDetected", &fCountEventDetected, "CountDetected/I");
-      if (fPVS->StoreReflected())
-        fTheOpDetTree->Branch("CountReflDetected", &fCountOpDetReflDetected, "CountReflDetected/I");
+      //if (fPVS->StoreReflected()) // FIXME: Is this a bug?
+        //fTheOpDetTree->Branch("CountReflDetected", &fCountOpDetReflDetected, "CountReflDetected/I");
     }
 
     //generating the tree for the light analysis:
@@ -293,6 +336,24 @@ namespace opdet {
   void SimPhotonCounter::endJob()
   {
     if (fPVS->IsBuildJob()) { art::ServiceHandle<phot::PhotonVisibilityService>()->StoreLibrary(); }
+  }
+
+  void SimPhotonCounter::fill_opdet_geo_tree() 
+  {
+    auto const* geom = lar::providerFrom<geo::Geometry>();
+    UInt_t nOpDets = geom->NOpDets();
+    for (size_t i : util::counter(nOpDets)) {
+      geo::OpDetGeo const& opDet = geom->OpDetGeoFromOpDet(i);
+      auto center = opDet.GetCenter();
+      center.GetCoordinates( opDetPos );
+      opDetH = opDet.Height();
+      opDetW = opDet.Width();
+      opDetL = opDet.Length();
+
+      fTheOpDetGeoTree->Fill();
+    }
+
+    return;
   }
 
   void SimPhotonCounter::analyze(art::Event const& evt)
@@ -581,11 +642,14 @@ namespace opdet {
           << "sim SimPhotons retrieved and you requested them.";
 
       //Get SimPhotonsLite from Event
+      int imod = 0;
       for (auto const& mod : fInputModule) {
+        fsimphModuleCode = (fInputModuleCode.empty()) ? 0 : fInputModuleCode.at(imod);
         // Loop over direct/reflected photons
         for (auto const& ph_handle : photon_handles) {
           // Do some checking before we proceed
           if (!ph_handle.isValid()) continue;
+
           if (ph_handle.provenance()->moduleLabel() != mod)
             continue; //not the most efficient way of doing this, but preserves the logic of the module. Andrzej
 
@@ -610,6 +674,10 @@ namespace opdet {
               fCountOpDetDetected = 0;
               fCountOpDetReflDetected = 0;
 
+              fPhotonTickTime.clear();
+              fNPhotonsPerTick.clear();
+              fNTickTime = 0;
+
               for (auto it = PhotonsMap.begin(); it != PhotonsMap.end(); it++) {
                 // Calculate wavelength in nm
                 if (Reflected) { fWavelength = kVisibleThreshold; }
@@ -617,8 +685,14 @@ namespace opdet {
                   fWavelength = kVUVWavelength; // original
                 }
 
+                //Reset photon time vectors
+
                 //Get arrival time from phot
                 fTime = it->first;
+
+                fNTickTime++;
+                fPhotonTickTime.emplace_back( it->first );
+                fNPhotonsPerTick.emplace_back( it->second );
 
                 for (int i = 0; i < it->second; i++) {
                   // Increment per OpDet counters and fill per phot trees
@@ -646,7 +720,9 @@ namespace opdet {
               }
 
               // Incremenent per event and fill Per OpDet trees
-              if (fMakeOpDetsTree) fTheOpDetTree->Fill();
+              if (fMakeOpDetsTree) {
+                fTheOpDetTree->Fill();
+              }
               fCountEventAll += fCountOpDetAll;
               fCountEventDetected += fCountOpDetDetected;
 
@@ -658,7 +734,7 @@ namespace opdet {
                 std::cout << "OpDetResponseInterface PerOpDet : Event " << fEventID << " OpDet "
                           << fOpChannel << " All " << fCountOpDetAll << " Det "
                           << fCountOpDetDetected << std::endl;
-            }
+            } // if ph_handle.size() > 0
             // Fill per event tree
             if (fMakeOpDetEventsTree) fTheEventTree->Fill();
 
@@ -672,8 +748,9 @@ namespace opdet {
             // add an empty record to the per event tree
             if (fMakeOpDetEventsTree) fTheEventTree->Fill();
           }
-        }
-      }
+        } // loop over ph_handles
+        imod++;
+      } // loop over fInputModule
     }
   } // SimPhotonCounter::analyze()
 
